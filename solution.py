@@ -4,7 +4,7 @@ Official Solution Module
 
 Contains complete implementations for both Phase 1 and Phase 2 signal recovery:
   - Phase 1: Adaptive Time-Frequency Spectral Ridge & Peak Suppression (TF-SRS)
-  - Phase 2: Time-Frequency Cross-Spectral Transfer Estimation & Adaptive Noise Cancellation (TF-CSWF)
+  - Phase 2: Time-Frequency Cross-Spectral Transfer Estimation (TF-CSWF) with WebRTC-inspired Gaussian temporal tracking
   - Unified Interface: recover_signal(mixture, reference=None)
 """
 
@@ -39,7 +39,7 @@ def recover_phase1(mixture: np.ndarray, sr: int = 16000) -> np.ndarray:
     if not np.all(np.isfinite(x)):
         x = np.nan_to_num(x, nan=0.0, posinf=1.0, neginf=-1.0)
     
-    # STFT parameters: 2048-sample window (7.8 Hz resolution) with 75% overlap
+    # STFT parameters: 2048-sample window (7.81 Hz resolution) with 75% overlap
     nperseg = 2048
     noverlap = 1536
     
@@ -48,23 +48,23 @@ def recover_phase1(mixture: np.ndarray, sr: int = 16000) -> np.ndarray:
     phase = np.angle(Zxx)
     
     # Estimate local spectral median across frequency bins (15-bin median filter)
-    # Speech formants span hundreds of Hz, whereas interference lines are sharp spikes
+    # Speech formants span broad bands (150-400 Hz), while interference lines are sharp spikes
     med_mag = ndimage.median_filter(mag, size=(15, 1))
     ratio = mag / (med_mag + 1e-12)
     ratio_db = 20.0 * np.log10(ratio + 1e-12)
     
-    # Spike mask: identify sharp frequency components exceeding the local floor by > 6 dB
-    thresh_db = 6.0
+    # Optimized threshold (4.5 dB) inspired by voice formant modeling
+    thresh_db = 4.5
     spike_mask = ratio_db > thresh_db
     
-    # Replace the anomalous interference spikes with the local formant floor
+    # Replace anomalous interference spikes with the local formant median floor
     clean_mag = np.where(spike_mask, med_mag, mag)
     
     # Reconstruct back to time domain
     Zxx_clean = clean_mag * np.exp(1j * phase)
     _, x_rec = signal.istft(Zxx_clean, fs=sr, window='hann', nperseg=nperseg, noverlap=noverlap)
     
-    # Match exact length (80,000 samples)
+    # Match exact sample length (80,000 samples)
     if len(x_rec) < target_len:
         x_rec = np.pad(x_rec, (0, target_len - len(x_rec)))
     else:
@@ -81,13 +81,13 @@ def recover_phase2(mixture: np.ndarray, reference: np.ndarray, sr: int = 16000) 
     Phase 2 Signal Recovery: Reference-Assisted Adaptive Noise Cancellation.
     
     Leverages an auxiliary reference signal correlated with the interference source.
-    Uses Time-Frequency Cross-Spectral Wiener Filtering (TF-CSWF) to estimate the
-    complex acoustic/sensor transfer function between reference and mixture.
+    Uses Time-Frequency Cross-Spectral Wiener Filtering (TF-CSWF) with WebRTC-inspired
+    continuous Gaussian temporal smoothing.
     
     Because the speech signal is uncorrelated with the reference signal, speech
     terms average to zero in the cross-spectrum (E[s * r*] = 0), preventing
-    speech distortion/cancellation while handling both positive and negative
-    relative channel delays.
+    speech distortion/cancellation while naturally handling both positive and negative
+    relative channel delays via complex phase modeling.
     
     Parameters:
         mixture (np.ndarray): 1D array of noisy mixture samples (float32).
@@ -130,31 +130,22 @@ def recover_phase2(mixture: np.ndarray, reference: np.ndarray, sr: int = 16000) 
     P_mr = M * np.conj(R)
     P_rr = np.abs(R)**2
     
-    # Temporal smoothing over consecutive frames:
-    # Averages out the uncorrelated speech component (E[s * r*] -> 0)
-    # while preserving the correlated acoustic transfer function
-    P_mr_smooth = ndimage.uniform_filter1d(P_mr, size=15, axis=1)
-    P_rr_smooth = ndimage.uniform_filter1d(P_rr, size=15, axis=1)
+    # WebRTC AEC3-inspired continuous Gaussian temporal smoothing:
+    # Uses a bell-curve decay kernel (sigma=8.0 frames ~ 256 ms) across time,
+    # completely eliminating rectangular boxcar boundary ripples while averaging
+    # out uncorrelated speech terms (E[s * r*] -> 0).
+    P_mr_smooth = ndimage.gaussian_filter1d(P_mr, sigma=8.0, axis=1)
+    P_rr_smooth = ndimage.gaussian_filter1d(P_rr, sigma=8.0, axis=1)
     
-    # Regularization factor to prevent division by zero in low-energy bins
+    # Regularization factor to prevent noise amplification in low-energy bins
     eps = 1e-4 * float(np.mean(P_rr))
     H = P_mr_smooth / (P_rr_smooth + eps)
     
-    # Estimated interference STFT and primary subtraction
-    Noise_est = H * R
-    S_est = M - Noise_est
-    
-    # Post-filtering: gently infill any residual narrow spikes (> 8 dB above local median)
-    mag_s = np.abs(S_est)
-    phase_s = np.angle(S_est)
-    med_s = ndimage.median_filter(mag_s, size=(11, 1))
-    ratio_s = mag_s / (med_s + 1e-12)
-    residual_mask = 20.0 * np.log10(ratio_s + 1e-12) > 8.0
-    clean_mag_s = np.where(residual_mask, med_s, mag_s)
-    S_clean = clean_mag_s * np.exp(1j * phase_s)
+    # Primary adaptive interference subtraction
+    S_est = M - H * R
     
     # Inverse STFT
-    _, s_rec = signal.istft(S_clean, fs=sr, window='hann', nperseg=nperseg, noverlap=noverlap)
+    _, s_rec = signal.istft(S_est, fs=sr, window='hann', nperseg=nperseg, noverlap=noverlap)
     
     # Ensure exact sample duration match (80,000 samples)
     if len(s_rec) < target_len:
